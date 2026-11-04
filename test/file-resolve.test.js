@@ -13,21 +13,26 @@ import { buildExportBasename } from '../lib/filename.mjs';
 import { resolveExplicitImportBasename } from '../lib/index.mjs';
 
 describe('explicit import filename policy', () => {
-    it('keeps plain CSV keys literal and legacy export precedence unchanged', () => {
-        for (const key of ['Customers', 'Customer.List', 'Customers.part1', 'encoded%2Bkey']) {
-            assert.deepEqual(resolveExplicitImportBasename(`${key}.CSV`), {
-                customerKey: key,
-                timestampPart: '',
-                ext: 'csv',
-            });
+    it('keeps plain keys literal and legacy export precedence unchanged', () => {
+        for (const extension of ['csv', 'tsv', 'json']) {
+            for (const key of ['Customers', 'Customer.List', 'Customers.part1', 'encoded%2Bkey']) {
+                assert.deepEqual(
+                    resolveExplicitImportBasename(`${key}.${extension.toUpperCase()}`),
+                    {
+                        customerKey: key,
+                        timestampPart: '',
+                        ext: extension,
+                    },
+                );
+            }
         }
         assert.equal(
             resolveExplicitImportBasename('encoded%2Bkey.mcdata.csv').customerKey,
             'encoded+key',
         );
         assert.equal(resolveExplicitImportBasename('Customers.mcdata.part1.csv').partNumber, 1);
-        for (const name of ['.csv', 'Customers.tsv', 'Customers.json']) {
-            assert.throws(() => resolveExplicitImportBasename(name), /Explicit import/);
+        for (const name of ['.csv', '.tsv', '.json', 'Customers.txt']) {
+            assert.throws(() => resolveExplicitImportBasename(name), /\.csv.*\.tsv.*\.json/);
         }
     });
     it('accepts explicit plain CSVs but ignores them during discovery and rejects collisions', async () => {

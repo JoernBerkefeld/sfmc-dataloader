@@ -532,13 +532,16 @@ describe('crossBuImport — global preparation', () => {
             assert.deepEqual(effects, []);
         });
     }
-    for (const failure of ['download', 'empty']) {
+    for (const failure of ['download', 'empty', 'oversized']) {
         it(`stages all API sources and rejects later ${failure} before target effects`, async (t) => {
             const root = await createFixtureRoot('cbi-api-stage-');
             const effects = captureCrossBu(t, async function* (route) {
                 if (route.includes('Z')) {
                     if (failure === 'download') {
                         throw new Error('synthetic later download');
+                    }
+                    if (failure === 'oversized') {
+                        yield { pageItems: [{ keys: { id: 'é'.repeat(2_750_001) }, values: {} }] };
                     }
                     return;
                 }
@@ -554,10 +557,16 @@ describe('crossBuImport — global preparation', () => {
                             backupBeforeImport: true,
                         }),
                     ),
-                failure === 'download' ? /synthetic later download/ : /no data rows/i,
+                failure === 'download'
+                    ? /synthetic later download/
+                    : failure === 'empty'
+                      ? /no data rows/i
+                      : /request body limit/,
             );
             assert.equal(effects.length, 2);
             assert.ok(effects.every((effect) => effect.type === 'download' && effect.mid === 111));
+            assert.match(effects[0].route, /key\/A\/rowset/);
+            assert.match(effects[1].route, /key\/Z\/rowset/);
         });
     }
     it('prepares format-correct multipart snapshots and identical ordered target uploads', async (t) => {

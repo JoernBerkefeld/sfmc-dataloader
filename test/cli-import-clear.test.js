@@ -151,6 +151,56 @@ describe('CLI async completion propagation', () => {
 
 describe('CLI plain CSV and cleanup safety', () => {
     for (const cross of [false, true]) {
+        for (const [extension, contents] of [
+            ['tsv', 'id\tvalue\n1\tone\n'],
+            ['json', '[{"id":"1","value":"one"}]'],
+        ]) {
+            it(`imports literal ${extension} keys (${cross ? 'cross-BU' : 'single-BU'})`, async (t) => {
+                const { root, directory } = await importProject();
+                const file = path.join(directory, `Customer.List.part1.${extension.toUpperCase()}`);
+                await fs.writeFile(file, contents);
+                const effects = captureSdk(t);
+                const arguments_ = cross
+                    ? [
+                          'node',
+                          'mcdata',
+                          'import',
+                          '--project',
+                          root,
+                          '--to',
+                          'C/B',
+                          '--file',
+                          file,
+                          '--no-backup-before-import',
+                      ]
+                    : argv(root, ['--file', file]);
+                assert.equal(await main(arguments_), 0);
+                const uploads = effects.filter(({ type }) => type === 'upload');
+                assert.equal(uploads.length, 1);
+                assert.ok(uploads[0].route.includes('Customer.List.part1'));
+                assert.deepEqual(uploads[0].body.items, [{ id: '1', value: 'one' }]);
+            });
+        }
+        it(`rejects mixed plain formats before effects (${cross ? 'cross-BU' : 'single-BU'})`, async (t) => {
+            const { root, directory } = await importProject();
+            const csv = path.join(directory, 'Customers.csv');
+            const json = path.join(directory, 'Customers.json');
+            await fs.writeFile(csv, 'id\n1\n');
+            await fs.writeFile(json, '[{"id":"1"}]');
+            const effects = captureSdk(t);
+            const selection = ['--file', csv, '--file', json];
+            const arguments_ = cross
+                ? ['node', 'mcdata', 'import', '--project', root, '--to', 'C/B', ...selection]
+                : argv(root, selection);
+            if (cross) {
+                await assert.rejects(main(arguments_), /Ambiguous|Duplicate/);
+            } else {
+                assert.equal(await main(arguments_), 1);
+            }
+            assert.deepEqual(effects, []);
+        });
+    }
+    for (const cross of [false, true]) {
         for (const failure of [false, 'collision', 'late-padding', 'flags']) {
             it(`preflights explicit plain CSV and cleanup before effects (${cross}, ${failure})`, async (t) => {
                 const { root, directory } = await importProject();
@@ -309,6 +359,63 @@ describe('CLI explicit export selection', () => {
             [[{ id: '3' }]],
         );
     });
+});
+
+describe('import row safety preflight', () => {
+    it('enforces the exact UTF-8 envelope boundary and JSON row shape', async () => {
+        const { preflightImportPaths } = await import('../lib/read-rows.mjs');
+        const { DEFAULT_MAX_BODY_BYTES } = await import('../lib/batch.mjs');
+        const { directory } = await importProject();
+        const file = path.join(directory, 'rows.json');
+        const overhead = Buffer.byteLength(JSON.stringify({ items: [{ value: '' }] }));
+        const exact = 'é'.repeat((DEFAULT_MAX_BODY_BYTES - overhead) / 2);
+        await fs.writeFile(file, JSON.stringify([{ value: exact }]));
+        await preflightImportPaths([file], 'json');
+        await fs.writeFile(file, JSON.stringify([{ value: exact + 'x' }]));
+        await assert.rejects(preflightImportPaths([file], 'json'), /request body limit/);
+        for (const row of [null, [], 1, 'text', true]) {
+            await fs.writeFile(file, JSON.stringify([{ id: 'ok' }, row]));
+            await assert.rejects(preflightImportPaths([file], 'json'), /rows must be/);
+        }
+    });
+
+    for (const cross of [false, true]) {
+        for (const format of ['csv', 'tsv', 'json']) {
+            it(`rejects oversized later ${format} before effects (cross=${cross})`, async (t) => {
+                const { root, directory } = await importProject();
+                const first = path.join(directory, `A.mcdata.${format}`);
+                const last = path.join(directory, `Z.mcdata.${format}`);
+                const huge = 'é'.repeat(2_750_001);
+                await fs.writeFile(first, format === 'json' ? '[{"id":"ok"}]' : 'id\nok\n');
+                await fs.writeFile(
+                    last,
+                    format === 'json' ? JSON.stringify([{ id: huge }]) : `id\n${huge}\n`,
+                );
+                const effects = captureSdk(t);
+                const selection = ['--file', first, '--file', last, '--backup-before-import'];
+                const arguments_ = cross
+                    ? [
+                          'node',
+                          'mcdata',
+                          'import',
+                          '--project',
+                          root,
+                          '--to',
+                          'C/B',
+                          ...selection,
+                          '--clear-before-import',
+                          '--i-accept-clear-data-risk',
+                      ]
+                    : argv(root, selection, true);
+                if (cross) {
+                    await assert.rejects(main(arguments_), /request body limit/);
+                } else {
+                    assert.equal(await main(arguments_), 1);
+                }
+                assert.deepEqual(effects, []);
+            });
+        }
+    }
 });
 
 describe('CLI whole-invocation file gate', () => {
