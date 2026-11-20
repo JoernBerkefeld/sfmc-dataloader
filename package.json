@@ -42,6 +42,8 @@
     },
     "scripts": {
         "test": "node --test test/*.test.js",
+        "verify:own-dependencies-latest": "node scripts/verify-own-dependencies-latest.mjs",
+        "preversion": "npm run verify:own-dependencies-latest",
         "benchmark:batch": "node scripts/benchmark-performance.mjs",
         "lint": "eslint .",
         "lint:fix": "eslint --fix .",
