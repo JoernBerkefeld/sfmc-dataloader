@@ -157,6 +157,76 @@ describe('pollAsyncImportCompletion', () => {
         ]);
     });
 
+    for (const signal of [{ hasErrors: true }, { resultStatus: 'Has Errors' }]) {
+        it(`reports Complete with ${JSON.stringify(signal)} as an error and lists only failed rows`, async (t) => {
+            const sdk = buildSdk([
+                { status: { requestStatus: 'Complete', ...signal } },
+                {
+                    items: [
+                        { message: 'Created DataExtensionObject', status: 'OK' },
+                        { message: 'NULL not allowed', status: 'Error' },
+                    ],
+                },
+            ]);
+            const result = pollAsyncImportCompletion(sdk, ['req-partial']);
+            await advance(t, 5000);
+            assert.equal(await result, true);
+            assert.deepEqual(messages(log.error), [
+                'Async import finished, but some rows had errors (requestId: req-partial).',
+                'Import error: NULL not allowed',
+            ]);
+            assert.ok(messages(log.info).every((line) => !line.includes('successfully')));
+        });
+    }
+
+    it('logs the reasons of a failed row instead of the generic message', async (t) => {
+        const sdk = buildSdk([
+            { status: { requestStatus: 'Complete', hasErrors: true } },
+            {
+                count: 2,
+                items: [
+                    { message: 'Created DataExtensionObject', status: 'OK' },
+                    {
+                        message: 'Errors Occurred',
+                        status: 'Error',
+                        errorCode: 2,
+                        errors: [
+                            { name: 'a', errorMessage: 'a is too long', errorCode: 70_002 },
+                            { name: 'b', errorMessage: 'b is not a date', errorCode: 70_001 },
+                        ],
+                    },
+                ],
+            },
+        ]);
+        const result = pollAsyncImportCompletion(sdk, ['req-reasons']);
+        await advance(t, 5000);
+        assert.equal(await result, true);
+        assert.equal(messages(log.error).at(-1), 'Import error: a is too long; b is not a date');
+        assert.deepEqual(messages(log.warn), []);
+    });
+
+    it('says so when Salesforce returns only some of the row results', async (t) => {
+        const sdk = buildSdk([
+            { status: { requestStatus: 'Complete', hasErrors: true } },
+            { count: 120, items: [{ message: 'Created DataExtensionObject', status: 'OK' }] },
+        ]);
+        const result = pollAsyncImportCompletion(sdk, ['req-short']);
+        await advance(t, 5000);
+        assert.equal(await result, true);
+        assert.deepEqual(messages(log.warn), [
+            'Async import: Salesforce returned results for only 1 of 120 rows; more rows may have errors.',
+        ]);
+    });
+
+    it('accepts Complete with explicit success fields', async (t) => {
+        const sdk = buildSdk([
+            { status: { requestStatus: 'Complete', hasErrors: false, resultStatus: 'OK' } },
+        ]);
+        const result = pollAsyncImportCompletion(sdk, ['req-ok']);
+        await advance(t, 5000);
+        assert.equal(await result, false);
+    });
+
     it('logs failed error-detail retrieval and continues with the error result retained', async (t) => {
         const sdk = buildSdk([failed, new Error('Details unavailable'), complete]);
         const result = pollAsyncImportCompletion(sdk, ['req-error', 'req-ok']);

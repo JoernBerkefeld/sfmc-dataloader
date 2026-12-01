@@ -61,6 +61,11 @@ function captureCrossBu(
                         ? operations.status(auth.account_id)
                         : { status: { requestStatus: 'Complete' } };
                 }
+                if (operations.isMissing?.(auth.account_id, route)) {
+                    throw Object.assign(new Error('synthetic missing key'), {
+                        response: { status: 404, data: { errorcode: 30_003 } },
+                    });
+                }
                 return { count: operations.count ?? 10 };
             },
             put: async (route, body) => {
@@ -81,8 +86,13 @@ function captureCrossBu(
         },
         soap: {
             retrieve: async () => ({ Results: [{ Name: 'id', Ordinal: 1 }] }),
-            perform: async () => {
-                effects.push({ type: 'clear', mid: auth.account_id });
+            perform: async (_type, action, body) => {
+                effects.push({
+                    type: 'clear',
+                    mid: auth.account_id,
+                    action,
+                    key: body.CustomerKey,
+                });
                 await operations.clear?.(auth.account_id);
             },
         },
@@ -94,6 +104,23 @@ function captureCrossBu(
     t.mock.method(console, 'warn', () => {});
     t.mock.method(console, 'error', () => {});
     return effects;
+}
+
+/**
+ * Creates the file that the next Prod backup or snapshot of "A" would use (with a fixed clock).
+ *
+ * @param {string} projectRoot
+ * @returns {Promise.<string>}
+ */
+async function occupyProductionOutput(projectRoot) {
+    const directory = path.join(projectRoot, 'data', 'MyCred', 'Prod');
+    await fs.mkdir(directory, { recursive: true });
+    const file = path.join(
+        directory,
+        buildExportBasename('A', '2026-01-01T00-00-00.000Z', 'csv', false),
+    );
+    await fs.writeFile(file, 'existing');
+    return file;
 }
 
 function importOptions(projectRoot, extra = {}) {
@@ -114,6 +141,178 @@ function importOptions(projectRoot, extra = {}) {
         ...extra,
     };
 }
+
+/**
+ * @param {'log'|'error'} level - mocked console method
+ * @returns {string}
+ */
+function logged(level) {
+    // eslint-disable-next-line no-console -- Reads the mocked console output.
+    return console[level].mock.calls.map((call) => call.arguments[0]).join('\n');
+}
+
+describe('crossBuImport — missing Data Extension keys', () => {
+    it('skips only the target/DE pair that is missing, including backup, snapshot and clear', async (t) => {
+        const root = await createFixtureRoot('cbi-missing-target-');
+        const filePaths = ['A', 'Z'].map((key) => path.join(root, `${key}.mcdata.csv`));
+        for (const file of filePaths) {
+            await fs.writeFile(file, 'id\n1\n');
+        }
+        const effects = captureCrossBu(t, undefined, {
+            isMissing: (mid, route) => mid === 222 && route.includes('/key/A/'),
+        });
+        assert.equal(
+            await crossBuImport(importOptions(root, { filePaths, backupBeforeImport: true })),
+            true,
+        );
+        const count = (type, mid) =>
+            effects.filter((effect) => effect.type === type && effect.mid === mid).length;
+        for (const type of ['download', 'clear', 'upload']) {
+            assert.equal(count(type, 222), 1, `${type} QA`);
+            assert.equal(count(type, 333), 2, `${type} Prod`);
+        }
+        assert.deepEqual(
+            effects
+                .filter(({ type }) => type === 'clear')
+                .map(({ mid, action, key }) => [mid, action, key]),
+            [
+                [333, 'ClearData', 'A'],
+                [222, 'ClearData', 'Z'],
+                [333, 'ClearData', 'Z'],
+            ],
+        );
+        assert.deepEqual(
+            effects
+                .filter(({ type }) => type === 'upload')
+                .map(({ mid, route }) => [mid, /key:([^/]+)/.exec(route)[1]]),
+            [
+                [333, 'A'],
+                [222, 'Z'],
+                [333, 'Z'],
+            ],
+        );
+        const qaFiles = await fs.readdir(path.join(root, 'data', 'MyCred', 'QA'));
+        assert.ok(qaFiles.length > 0);
+        assert.ok(qaFiles.every((name) => name.startsWith('Z.')));
+        assert.match(logged('error'), /Import problem: MyCred\/QA DE "A".*Rename the file/);
+        assert.match(logged('log'), /Import completed: MyCred\/Prod DE "A"/);
+        assert.match(logged('log'), /Total imports completed: 3/);
+    });
+
+    it('skips a key missing in the source BU and copies the others', async (t) => {
+        const root = await createFixtureRoot('cbi-missing-source-');
+        const effects = captureCrossBu(t, undefined, {
+            isMissing: (mid, route) => mid === 111 && route.includes('/key/A/'),
+        });
+        assert.equal(
+            await crossBuImport(
+                importOptions(root, {
+                    sourceCred: 'MyCred',
+                    sourceBu: 'Dev',
+                    deKeys: ['A', 'Z'],
+                }),
+            ),
+            true,
+        );
+        assert.ok(effects.every(({ route }) => !route?.includes('/key/A/')));
+        assert.equal(effects.filter(({ type }) => type === 'upload').length, 2);
+        assert.match(logged('error'), /Import problem: MyCred\/Dev DE "A"/);
+        assert.doesNotMatch(logged('error'), /Rename the file/);
+    });
+
+    it('touches no target when every key is missing in the source BU', async (t) => {
+        const root = await createFixtureRoot('cbi-missing-all-source-');
+        let targetLookups = 0;
+        const effects = captureCrossBu(t, undefined, {
+            isMissing: (mid) => {
+                targetLookups += mid === 111 ? 0 : 1;
+                return mid === 111;
+            },
+        });
+        assert.equal(
+            await crossBuImport(
+                importOptions(root, {
+                    sourceCred: 'MyCred',
+                    sourceBu: 'Dev',
+                    deKeys: ['A', 'Z'],
+                    backupBeforeImport: true,
+                    // Must not even get as far as asking for consent.
+                    acceptRiskFlag: false,
+                }),
+            ),
+            true,
+        );
+        assert.deepEqual(effects, []);
+        assert.equal(targetLookups, 0);
+        assert.ok(!(await fs.readdir(root)).includes('data'));
+        assert.match(logged('error'), /Total import problems: 2$/);
+    });
+
+    for (const api of [false, true]) {
+        it(`handles repeated targets and keys only once (${api ? 'API' : 'file'} mode)`, async (t) => {
+            const root = await createFixtureRoot('cbi-repeats-');
+            const source = path.join(root, 'A.mcdata.csv');
+            await fs.writeFile(source, 'id\n1\n');
+            const effects = captureCrossBu(t);
+            const [qa, production] = importOptions(root).targets;
+            assert.equal(
+                await crossBuImport(
+                    importOptions(root, {
+                        targets: [qa, production, { ...qa }],
+                        mode: 'upsert',
+                        ...(api
+                            ? { sourceCred: 'MyCred', sourceBu: 'Dev', deKeys: ['A', 'A'] }
+                            : { filePaths: [source] }),
+                    }),
+                ),
+                false,
+            );
+            for (const type of ['clear', 'upload']) {
+                assert.deepEqual(
+                    effects.filter((effect) => effect.type === type).map(({ mid }) => mid),
+                    [222, 333],
+                );
+            }
+            assert.equal(effects.filter(({ type }) => type === 'download').length, api ? 1 : 0);
+        });
+    }
+
+    for (const count of [10, 0]) {
+        it(`says whether the old rows are gone if an import fails (${count} old rows)`, async (t) => {
+            const root = await createFixtureRoot('cbi-cleared-');
+            const source = path.join(root, 'A.mcdata.csv');
+            await fs.writeFile(source, 'id\n1\n');
+            captureCrossBu(t, undefined, {
+                count,
+                status: () => ({ status: { requestStatus: 'Error' } }),
+            });
+            assert.equal(await crossBuImport(importOptions(root, { filePaths: [source] })), true);
+            assert.equal(
+                /Import problem: .*The old rows were already deleted/.test(logged('error')),
+                count > 0,
+            );
+        });
+    }
+
+    it('changes nothing when no target has the key', async (t) => {
+        const root = await createFixtureRoot('cbi-missing-all-');
+        const source = path.join(root, 'A.mcdata.csv');
+        await fs.writeFile(source, 'id\n1\n');
+        const effects = captureCrossBu(t, undefined, { isMissing: () => true });
+        assert.equal(
+            await crossBuImport(
+                importOptions(root, {
+                    filePaths: [source],
+                    backupBeforeImport: true,
+                    acceptRiskFlag: false,
+                }),
+            ),
+            true,
+        );
+        assert.deepEqual(effects, []);
+        assert.ok(!(await fs.readdir(root)).includes('data'));
+    });
+});
 
 describe('crossBuImport — async completion propagation', () => {
     for (const api of [false, true]) {
@@ -796,10 +995,7 @@ describe('crossBuImport — output preservation and fan-out diagnostics', () => 
                 (error) => {
                     assert.match(error.message, /MyCred\/Prod DE "A"/);
                     assert.ok(error.message.includes(`CLEAR status: ${clearState}`));
-                    assert.match(
-                        error.message,
-                        /Earlier accepted target jobs: 1 \(MyCred\/QA DE "A"\)/,
-                    );
+                    assert.doesNotMatch(error.message, /MyCred\/QA/);
                     assert.match(error.message, /acceptance does not confirm completion/);
                     assert.match(error.message, /No automatic retry or rollback/);
                     assert.deepEqual(error.importSubmission, {
@@ -842,7 +1038,7 @@ describe('crossBuImport — output preservation and fan-out diagnostics', () => 
             await assert.rejects(
                 () => crossBuImport(importOptions(root, { filePaths: [source] })),
                 (error) => {
-                    assert.match(error.message, /Earlier accepted target jobs: 1/);
+                    assert.doesNotMatch(error.message, /MyCred\/QA/);
                     assert.match(error.message, /CLEAR status: succeeded/);
                     assert.deepEqual(error.importSubmission, {
                         acceptedRows: 2500,
@@ -855,24 +1051,19 @@ describe('crossBuImport — output preservation and fan-out diagnostics', () => 
             );
         });
     }
-    it('preserves a prior snapshot when a later repeated target collides, before any mutation', async (t) => {
+    it('keeps existing files when the snapshot of a later target collides, before any mutation', async (t) => {
         const root = await createFixtureRoot('cbi-duplicate-snapshot-');
         const source = path.join(root, 'A.mcdata.csv');
         const bytes = 'id\n1\n';
         await fs.writeFile(source, bytes);
         const effects = captureCrossBu(t);
         t.mock.method(Date.prototype, 'toISOString', () => '2026-01-01T00:00:00.000Z');
-        const target = { credential: 'MyCred', bu: 'QA' };
+        const existing = await occupyProductionOutput(root);
         await assert.rejects(
-            () =>
-                crossBuImport(
-                    importOptions(root, {
-                        filePaths: [source],
-                        targets: [target, target],
-                    }),
-                ),
+            () => crossBuImport(importOptions(root, { filePaths: [source] })),
             /already exists; refusing to overwrite/,
         );
+        assert.equal(await fs.readFile(existing, 'utf8'), 'existing');
         const directory = path.join(root, 'data', 'MyCred', 'QA');
         const files = await fs.readdir(directory);
         assert.equal(files.length, 1);
@@ -883,24 +1074,21 @@ describe('crossBuImport — output preservation and fan-out diagnostics', () => 
         assert.equal(await fs.readFile(source, 'utf8'), bytes);
         assert.deepEqual(effects, []);
     });
-    it('rejects repeated target backup output before truncation or mutation', async (t) => {
+    it('keeps existing files when the backup of a later target collides, before any mutation', async (t) => {
         const root = await createFixtureRoot('cbi-duplicate-backup-');
         const source = path.join(root, 'A.mcdata.csv');
         await fs.writeFile(source, 'id\n1\n');
         const effects = captureCrossBu(t);
         t.mock.method(Date.prototype, 'toISOString', () => '2026-01-01T00:00:00.000Z');
-        const target = { credential: 'MyCred', bu: 'QA' };
+        const existing = await occupyProductionOutput(root);
         await assert.rejects(
             () =>
                 crossBuImport(
-                    importOptions(root, {
-                        filePaths: [source],
-                        targets: [target, target],
-                        backupBeforeImport: true,
-                    }),
+                    importOptions(root, { filePaths: [source], backupBeforeImport: true }),
                 ),
             /already exists; refusing to overwrite/,
         );
+        assert.equal(await fs.readFile(existing, 'utf8'), 'existing');
         const directory = path.join(root, 'data', 'MyCred', 'QA');
         const files = await fs.readdir(directory);
         assert.equal(files.length, 1);

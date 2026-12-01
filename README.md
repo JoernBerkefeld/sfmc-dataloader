@@ -93,7 +93,7 @@ mcdata import MyCred/MyBU --de MyDE_CustomerKey --mode upsert
 
 If an explicit `--file` selection contains more than one export run or format for the same DE, the import is rejected instead of silently choosing one. Automatic file discovery still chooses the newest run.
 
-Imports use the **asynchronous** bulk row API only: `POST` for `--mode insert`, `PUT` for `--mode upsert` (same endpoint path). After uploading, `mcdata` waits 5 seconds before checking the first valid request ID, then checks request IDs sequentially without repeating that initial wait. Each request still waits 5 seconds between status checks while it is `Pending` or `Executing`, until it reaches a terminal status such as `Complete` or `Error`. On `Error`, per-row error messages are printed to the log so you can see exactly which records failed. The process exits with code 1 if any import job fails or completion cannot be confirmed (including missing request IDs, unavailable status responses, or unexpected statuses), which also surfaces as an error notification in the VS Code extension. Submitted work may still run after an unconfirmed result; no automatic rollback is performed.
+Imports use the **asynchronous** bulk row API only: `POST` for `--mode insert`, `PUT` for `--mode upsert` (same endpoint path). After uploading, `mcdata` waits 5 seconds before checking the first valid request ID, then checks request IDs sequentially without repeating that initial wait. Each request still waits 5 seconds between status checks while it is `Pending` or `Executing`, until it reaches a terminal status such as `Complete` or `Error`. On `Error`, per-row error messages are printed to the log so you can see exactly which records failed. A job that finishes with errors in some rows is not a success either: the reasons for the failed rows are logged. The process exits with code 1 if any import job fails, a Data Extension is missing, or completion cannot be confirmed (including missing request IDs, unavailable status responses, or unexpected statuses), which also surfaces as an error notification in the VS Code extension. Submitted work may still run after an unconfirmed result; no automatic rollback is performed.
 
 Resolves the latest matching export file under `./data/MyCred/MyBU/` for that DE key. The file format is detected automatically from the file extension (`.csv`, `.tsv`, `.json`).
 
@@ -113,6 +113,7 @@ Explicit `--file` selections also accept `Customers.csv`, `Customer.List.TSV` an
 
 Before the first CLEAR or upload, a single-BU CLI import resolves and validates **all selected DEs and files**, including repeated `--file` inputs and imports without `--clear-before-import`. Cross-BU file imports validate all selected sources; API-mode cross-BU imports download and validate every requested source before any target is cleared or uploaded to.
 
+- **All import files (CSV, TSV, JSON) must be UTF-8**, with or without a BOM. Otherwise the import stops before any backup, snapshot, CLEAR or upload, and the error lists every affected file. Export the data again as UTF-8, and do not open the new file in Microsoft Excel: Excel may save it automatically and damage special characters. Converting the old file does not restore characters that were already lost.
 - CSV/TSV files are scanned to the end with strict quote and column-count checks; duplicate column headers are rejected. A leading UTF-8 BOM is handled before quoted headers or continuation data. CSV syntax quotes are decoded without stripping literal quotes from headers or values; empty cells, Unicode, quoted separators and multiline values are preserved as strings.
 - Selected multipart runs must start at `part1`, have contiguous, unique part numbers, and not mix numbered and unnumbered files. Every selected part must be readable. The first part supplies headers; later parts contain data only. A header-only first part is valid when later parts contain rows; a complete set with no data rows is rejected.
 - Validation supplies the headers and total record count used for streaming import, avoiding a separate recount scan. CSV/TSV preflight does not retain all rows in memory. JSON inputs accept a row array or `{ "items": [...] }` and must contain data; every row must be a non-null object, not an array. File-import preflight rejects any row whose one-row JSON `items` envelope exceeds 5,500,000 UTF-8 bytes before backup, CLEAR, or upload.
@@ -120,6 +121,19 @@ Before the first CLEAR or upload, a single-BU CLI import resolves and validates 
 Keep selected source files unchanged until the import finishes: preflight is not a snapshot or a lock against external edits. Backups are checked against the selected sources so the job cannot overwrite its own inputs, including through aliases or hard links. Cross-BU imports prepare all required target snapshots before the first target mutation, preserve logical records when converting multipart sources, and refuse to overwrite existing backup/snapshot destinations.
 
 Preflight prevents known input/preparation failures from causing CLEAR or upload effects; it is **not a transaction or rollback guarantee**. Later API or operational failures can leave cleared targets and earlier accepted submissions. Failure diagnostics distinguish accepted rows/requests from confirmed completion; a failed request may also have reached the server. There is no automatic rollback or job-level restart, and async acceptance alone does not mean the rows completed successfully.
+
+#### Missing Data Extensions and results
+
+Before any backup, snapshot, CLEAR or upload, `mcdata` looks up every External Key in each target BU, and in the source BU for API-mode imports. Keys that do not exist are reported and skipped; all others are still imported. In cross-BU imports, only the affected combination of BU and Data Extension is skipped. Shared Data Extensions are found by their plain key. Permission or network errors do not count as "missing".
+
+Results are separate messages, one per Data Extension and BU:
+
+- `Import completed: …` (info): Salesforce confirmed the import without row errors.
+- `Import problem: …` (error): the Data Extension is missing, or the import is not confirmed as fully successful. Some of the new rows may have been saved. The message also says if a clear has already deleted the old rows.
+
+If there are problems, separate totals follow at the end. Any other failure still stops the run. If it happens while a job is running, the error names that job and the jobs that were not started. If there were earlier results, the totals include this failure.
+
+Cross-BU imports handle each target BU and Data Extension only once, even if you list them more than once.
 
 #### Payload sizing and synthetic benchmark
 

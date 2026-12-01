@@ -66,8 +66,8 @@ function captureSdk(t, count = 10) {
             },
         },
         soap: {
-            perform: async () => {
-                effects.push({ type: 'clear' });
+            perform: async (type, action, body) => {
+                effects.push({ type: 'clear', call: [type, action, body.CustomerKey] });
             },
         },
     };
@@ -78,6 +78,39 @@ function captureSdk(t, count = 10) {
     t.mock.method(console, 'warn', () => {});
     t.mock.method(console, 'error', () => {});
     return effects;
+}
+
+/**
+ * @param {'log'|'warn'|'error'} level - mocked console method
+ * @returns {string}
+ */
+function logged(level) {
+    // eslint-disable-next-line no-console -- Reads the mocked console output.
+    return console[level].mock.calls.map((call) => call.arguments[0]).join('\n');
+}
+
+function missingKeyError(key) {
+    return Object.assign(new Error(`custom object data cannot be retrieved for key: ${key}`), {
+        response: { status: 404, data: { errorcode: 30_003 } },
+    });
+}
+
+/**
+ * Makes the mocked SDK answer like the live API for keys that do not exist.
+ *
+ * @param {string[]} keys
+ * @param {(key: string) => Error} [createError]
+ */
+function rejectKeys(keys, createError = missingKeyError) {
+    const { rest } = globalThis.__cliImportSdk;
+    const { get } = rest;
+    rest.get = async (route) => {
+        const key = keys.find((candidate) => route.includes(`/key/${candidate}/rowset`));
+        if (key) {
+            throw createError(key);
+        }
+        return get(route);
+    };
 }
 
 function argv(root, selection, shouldClear = false) {
@@ -283,6 +316,244 @@ describe('CLI plain CSV and cleanup safety', () => {
             );
         }
     });
+});
+
+describe('CLI missing Data Extension keys', () => {
+    for (const byDe of [true, false]) {
+        for (const full of [true, false]) {
+            it(`skips only the missing key (${byDe ? '--de' : '--file'}, backup+clear=${full})`, async (t) => {
+                const { root, directory } = await importProject();
+                const selection = [];
+                for (const key of ['A', 'Missing', 'Z']) {
+                    const file = path.join(directory, `${key}.mcdata.csv`);
+                    await fs.writeFile(file, 'id\n1\n');
+                    selection.push(...(byDe ? ['--de', key] : ['--file', file]));
+                }
+                const effects = captureSdk(t);
+                rejectKeys(['Missing']);
+                let effectsAtReport;
+                // eslint-disable-next-line no-console -- Already mocked; records when the report is printed.
+                console.error.mock.mockImplementation((line) => {
+                    if (line.includes('Import problem: C/B DE "Missing"')) {
+                        effectsAtReport = effects.length;
+                    }
+                });
+                assert.equal(
+                    await main(
+                        argv(
+                            root,
+                            [...selection, ...(full ? ['--backup-before-import'] : [])],
+                            full,
+                        ),
+                    ),
+                    1,
+                );
+                assert.equal(effectsAtReport, 0);
+                assert.deepEqual(
+                    effects.map(({ type }) => type),
+                    full
+                        ? ['backup', 'backup', 'clear', 'upload', 'clear', 'upload']
+                        : ['upload', 'upload'],
+                );
+                assert.ok(effects.every(({ route }) => !route?.includes('Missing')));
+                assert.deepEqual(
+                    effects.filter(({ type }) => type === 'clear').map(({ call }) => call),
+                    full
+                        ? [
+                              ['DataExtension', 'ClearData', 'A'],
+                              ['DataExtension', 'ClearData', 'Z'],
+                          ]
+                        : [],
+                );
+                assert.deepEqual(
+                    effects
+                        .filter(({ type }) => type === 'upload')
+                        .map(({ route }) => /key:([^/]+)/.exec(route)[1]),
+                    ['A', 'Z'],
+                );
+                const errors = logged('error');
+                assert.equal(errors.includes('Rename the file'), !byDe);
+                assert.equal(errors.includes('Missing.mcdata.csv'), !byDe);
+                assert.doesNotMatch(errors, /DE "A"|DE "Z"|Import completed/);
+                assert.match(errors, /Total import problems: 1/);
+                const info = logged('log');
+                assert.match(info, /Import completed: C\/B DE "A"/);
+                assert.match(info, /Import completed: C\/B DE "Z"/);
+                assert.match(info, /Total imports completed: 2/);
+                assert.doesNotMatch(info, /DE "Missing"|Import problem/);
+            });
+        }
+    }
+
+    it('does nothing else when every key is missing, without asking for clear consent', async (t) => {
+        const { root, directory } = await importProject();
+        const file = path.join(directory, 'Missing.csv');
+        await fs.writeFile(file, 'id\n1\n');
+        const effects = captureSdk(t);
+        rejectKeys(['Missing']);
+        assert.equal(
+            await main(
+                argv(root, ['--file', file, '--backup-before-import', '--clear-before-import']),
+            ),
+            1,
+        );
+        assert.deepEqual(effects, []);
+        assert.deepEqual(await fs.readdir(directory), ['Missing.csv']);
+    });
+
+    for (const [name, response] of [
+        ['403', { status: 403, data: { errorcode: 20_002 } }],
+        ['other 404', { status: 404, data: { errorcode: 1 } }],
+        ['network error', undefined],
+    ]) {
+        it(`does not treat a ${name} as a missing key`, async (t) => {
+            const { root, directory } = await importProject();
+            await fs.writeFile(path.join(directory, 'A.mcdata.csv'), 'id\n1\n');
+            const effects = captureSdk(t);
+            rejectKeys(['A'], () => Object.assign(new Error('synthetic'), { response }));
+            assert.equal(await main(argv(root, ['--de', 'A'])), 0);
+            assert.deepEqual(
+                effects.map(({ type }) => type),
+                ['upload'],
+            );
+        });
+    }
+
+    it('keeps the missing-key report when a later backup fails', async (t) => {
+        const { root, directory } = await importProject();
+        for (const key of ['A', 'Missing']) {
+            await fs.writeFile(path.join(directory, `${key}.mcdata.csv`), 'id\n1\n');
+        }
+        const effects = captureSdk(t);
+        rejectKeys(['Missing']);
+        // eslint-disable-next-line require-yield -- Fails before the first page.
+        globalThis.__cliImportSdk.rest.getBulkPages = async function* () {
+            throw new Error('synthetic backup failure');
+        };
+        await assert.rejects(
+            main(argv(root, ['--de', 'Missing', '--de', 'A', '--backup-before-import'], true)),
+            /synthetic backup failure/,
+        );
+        assert.match(logged('error'), /Import problem: C\/B DE "Missing"/);
+        assert.match(logged('error'), /Total import problems: 2$/);
+        assert.deepEqual(effects, []);
+    });
+
+    it('names the jobs that were not started after a failure', async (t) => {
+        const { root, directory } = await importProject();
+        for (const key of ['A', 'M', 'Z']) {
+            await fs.writeFile(path.join(directory, `${key}.mcdata.csv`), 'id\n1\n');
+        }
+        captureSdk(t);
+        const { put } = globalThis.__cliImportSdk.rest;
+        globalThis.__cliImportSdk.rest.put = async (route, body) => {
+            if (route.includes('key:M')) {
+                throw new Error('synthetic upload failure');
+            }
+            return put(route, body);
+        };
+        await assert.rejects(
+            main(argv(root, ['--de', 'A', '--de', 'M', '--de', 'Z'])),
+            /DE "M".*synthetic upload failure.*Not started: DE "Z"\./,
+        );
+        assert.match(logged('log'), /Import completed: C\/B DE "A"/);
+        assert.match(logged('log'), /Total imports completed: 1$/);
+        // The failure is counted, but its message is only in the thrown error.
+        assert.match(logged('error'), /Total import problems: 1$/);
+        assert.doesNotMatch(logged('error'), /Import problem:|synthetic upload failure/);
+    });
+
+    it('prints no totals when the only import stops the run', async (t) => {
+        const { root, directory } = await importProject();
+        await fs.writeFile(path.join(directory, 'A.mcdata.csv'), 'id\n1\n');
+        captureSdk(t);
+        globalThis.__cliImportSdk.rest.put = async () => {
+            throw new Error('synthetic upload failure');
+        };
+        await assert.rejects(main(argv(root, ['--de', 'A'])), /synthetic upload failure/);
+        assert.doesNotMatch(logged('log') + logged('error'), /Total import/);
+    });
+
+    for (const [name, shouldClear, count] of [
+        ['after a clear', true, 10],
+        ['without a clear', false, 10],
+        ['when an empty Data Extension was not cleared', true, 0],
+    ]) {
+        it(`says whether the old rows are gone if the import fails ${name}`, async (t) => {
+            const { root, directory } = await importProject();
+            await fs.writeFile(path.join(directory, 'A.mcdata.csv'), 'id\n1\n');
+            captureSdk(t, count);
+            const { get } = globalThis.__cliImportSdk.rest;
+            globalThis.__cliImportSdk.rest.get = async (route) =>
+                route.endsWith('/status') ? { status: { requestStatus: 'Error' } } : get(route);
+            assert.equal(await main(argv(root, ['--de', 'A'], shouldClear)), 1);
+            assert.equal(
+                /Import problem: .*The old rows were already deleted/.test(logged('error')),
+                name === 'after a clear',
+            );
+        });
+    }
+
+    it('lists an import with failed rows as a problem, not as completed', async (t) => {
+        const { root, directory } = await importProject();
+        await fs.writeFile(path.join(directory, 'A.mcdata.csv'), 'id\n1\n');
+        captureSdk(t);
+        const { get } = globalThis.__cliImportSdk.rest;
+        globalThis.__cliImportSdk.rest.get = async (route) =>
+            route.endsWith('/status')
+                ? { status: { requestStatus: 'Complete', hasErrors: true } }
+                : get(route);
+        assert.equal(await main(argv(root, ['--de', 'A'])), 1);
+        assert.match(
+            logged('error'),
+            /Import problem: C\/B DE "A".*Some of the new rows may have been saved/,
+        );
+        assert.doesNotMatch(logged('log'), /Import completed:/);
+    });
+});
+
+describe('CLI UTF-8 gate', () => {
+    for (const mode of ['--de', '--file', 'cross']) {
+        it(`lists every file that is not UTF-8 before any effect (${mode})`, async (t) => {
+            const { root, directory } = await importProject();
+            const names = ['Good.mcdata.csv', 'Bad1.mcdata.csv', 'Bad2.mcdata.tsv'];
+            const files = names.map((name) => path.join(directory, name));
+            await fs.writeFile(files[0], '\u{FEFF}id\nmöchten łódź Привет\n');
+            for (const file of files.slice(1)) {
+                await fs.writeFile(file, Buffer.from('id\nmöchten\n', 'latin1'));
+            }
+            const effects = captureSdk(t);
+            let remoteCalls = 0;
+            globalThis.__cliImportSdk.rest.get = async () => {
+                remoteCalls++;
+                return { count: 1 };
+            };
+            const selection =
+                mode === '--de'
+                    ? ['--de', 'Good', '--de', 'Bad1', '--de', 'Bad2']
+                    : files.flatMap((file) => ['--file', file]);
+            const arguments_ = argv(root, [...selection, '--backup-before-import'], true);
+            let message;
+            if (mode === 'cross') {
+                arguments_.splice(3, 1, '--to', 'C/B');
+                await assert.rejects(main(arguments_), (error) => {
+                    message = error.message;
+                    return true;
+                });
+            } else {
+                assert.equal(await main(arguments_), 1);
+                message = logged('error');
+            }
+            assert.match(message, /Bad1\.mcdata\.csv/);
+            assert.match(message, /Bad2\.mcdata\.tsv/);
+            assert.doesNotMatch(message, /Good\.mcdata\.csv/);
+            assert.match(message, /Export the data again/);
+            assert.match(message, /Do NOT open the new file in Microsoft Excel/);
+            assert.deepEqual(effects, []);
+            assert.equal(remoteCalls, 0);
+            assert.deepEqual(new Set(await fs.readdir(directory)), new Set(names));
+        });
+    }
 });
 
 describe('CLI explicit export selection', () => {
@@ -659,14 +930,21 @@ describe('CLI whole-invocation file gate', () => {
                             error.message,
                             clear ? /CLEAR status: succeeded/ : /CLEAR status: not requested/,
                         );
-                        assert.match(error.message, /Prior source jobs submitted: 1 \(A\)/);
+                        assert.doesNotMatch(error.message, /DE "A"/);
                         assert.match(error.message, /2500 rows in 1 requests accepted/);
-                        assert.match(error.message, /async acceptance is not completion/);
+                        assert.match(error.message, /async acceptance does not confirm completion/);
+                        assert.match(error.message, /No automatic retry or rollback/);
                         assert.doesNotMatch(error.message, /nothing imported/i);
                         return true;
                     },
                 );
                 assert.equal(uploads, 3);
+                // A was accepted without a request ID, so it must never be listed as completed.
+                assert.match(
+                    logged('error'),
+                    /Import problem: C\/B DE "A" was sent, but not confirmed/,
+                );
+                assert.doesNotMatch(logged('log'), /Import completed:/);
                 assert.deepEqual(
                     effects.map((effect) => effect.type),
                     clear
@@ -697,8 +975,16 @@ describe('CLI whole-invocation file gate', () => {
                             true,
                         ),
                     ),
-                /CLEAR status: attempted; outcome unknown.*Prior source jobs submitted: 1 \(A\).*synthetic CLEAR failure/,
+                (error) => {
+                    assert.match(
+                        error.message,
+                        /DE "Z".*CLEAR status: attempted; outcome unknown.*synthetic CLEAR failure/,
+                    );
+                    assert.doesNotMatch(error.message, /DE "A"/);
+                    return true;
+                },
             );
+            assert.match(logged('log'), /Import completed: C\/B DE "A" \(1 rows\)/);
             assert.deepEqual(
                 effects.map((effect) => effect.type),
                 ['clear', 'upload', 'clear'],

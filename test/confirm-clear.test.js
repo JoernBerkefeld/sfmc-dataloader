@@ -88,6 +88,23 @@ describe('confirmClearBeforeImport', () => {
         assert.ok(message.includes('DE_A'), 'should list the DE key under each BU');
     });
 
+    it('lists only the keys that will be cleared in each target', async () => {
+        const { stream: output, text } = makeOutput();
+        await confirmClearBeforeImport({
+            deKeys: ['DE_A', 'DE_B'],
+            targets: [
+                { credential: 'C', bu: 'QA', deKeys: ['DE_A'] },
+                { credential: 'C', bu: 'Prod', deKeys: ['DE_A', 'DE_B'] },
+            ],
+            acceptRiskFlag: false,
+            isTTY: true,
+            stdin: Readable.from(['YES\n']),
+            stdout: output,
+        });
+        assert.equal(text().split('DE_B').length - 1, 1);
+        assert.ok(text().indexOf('DE_B') > text().indexOf('C/Prod'));
+    });
+
     it('aborts when user does not type YES', async () => {
         const input = Readable.from(['no\n']);
         const { stream: output } = makeOutput();
